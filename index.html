@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Family Tree Visualiser</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="style.css" />
+  <!-- Font -->
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <!-- D3.js and Dagre -->
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
+</head>
+<body>
+  <div class="header">
+    <h1>Family Tree</h1>
+    <p>Scroll to zoom, drag to move</p>
+    <div class="controls" style="margin-top: 15px; display: flex; gap: 10px;">
+      <input type="text" id="person-search" list="person-list" placeholder="Search ancestors..." style="padding: 10px 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); outline: none; background: rgba(15,23,42,0.6); color: white; font-family: inherit; width: 250px;" autocomplete="off" />
+      <datalist id="person-list"></datalist>
+      <button id="reset-btn" style="padding: 10px 16px; border-radius: 8px; border: none; background: #38bdf8; color: #0f172a; font-weight: 600; font-family: inherit; cursor: pointer; transition: background 0.2s;">Show All</button>
+    </div>
+  </div>
+  
+  <div id="graph-container"></div>
+
+  <!-- Load data -->
+  <script src="data.js"></script>
+  
+  <script>
+    // 1. Parser
+    function parseGedcom(text) {
+      const lines = text.split('\n');
+      const individuals = {};
+      const families = {};
+      const media = {};
+      
+      let currentObj = null;
+      let currentType = null;
+      let currentId = null;
+      
+      for (const line of lines) {
+        const match = line.match(/^\s*(\d+)\s+(@([^@]+)@\s+)?([A-Za-z0-9_]+)(?:\s+(.*))?/);
+        if (!match) continue;
+        
+        const level = parseInt(match[1], 10);
+        const id = match[3];
+        const tag = match[4];
+        const value = match[5] ? match[5].trim() : '';
+        
+        if (level === 0) {
+          if (id) {
+            currentId = id;
+            currentType = tag;
+            if (tag === 'INDI') {
+              individuals[id] = { id, name: '', sex: '', birth: '', death: '', familiesAsChild: [], familiesAsSpouse: [], photos: [] };
+              currentObj = individuals[id];
+            } else if (tag === 'FAM') {
+              families[id] = { id, husband: null, wife: null, children: [] };
+              currentObj = families[id];
+            } else if (tag === 'OBJE') {
+              media[id] = { id, file: '' };
+              currentObj = media[id];
+            } else {
+              currentObj = null;
+            }
+          }
+        } else if (level === 1 && currentObj) {
+          if (currentType === 'INDI') {
+            currentObj._lastEvent = tag;
+            if (tag === 'NAME') currentObj.name = value.replace(/\//g, '');
+            else if (tag === 'SEX') currentObj.sex = value;
+            else if (tag === 'FAMC') currentObj.familiesAsChild.push(value.replace(/@/g, ''));
+            else if (tag === 'FAMS') currentObj.familiesAsSpouse.push(value.replace(/@/g, ''));
+            else if (tag === 'OBJE') currentObj.photos.push(value.replace(/@/g, ''));
+          } else if (currentType === 'FAM') {
+            if (tag === 'HUSB') currentObj.husband = value.replace(/@/g, '');
+            else if (tag === 'WIFE') currentObj.wife = value.replace(/@/g, '');
+            else if (tag === 'CHIL') currentObj.children.push(value.replace(/@/g, ''));
+          } else if (currentType === 'OBJE') {
+            if (tag === 'FILE') currentObj.file = value;
+          }
+        } else if (level === 2 && currentObj) {
+            if (currentType === 'INDI' && currentObj._lastEvent) {
+                if (tag === 'DATE') {
+                    if (currentObj._lastEvent === 'BIRT') currentObj.birth = value;
+                    if (currentObj._lastEvent === 'DEAT') currentObj.death = value;
+                }
+            }
+        }
+      }
+      return { individuals, families, media };
+    }
+
+    // Initialize Data
+    const rawData = window.GEDCOM_DATA;
+    const gedcomText = typeof rawData === 'string' ? rawData : rawData.value;
+    
+    if (gedcomText) {
+      const { individuals, families, media } = parseGedcom(gedcomText);
+
+      // Setup Datalist for Autocomplete
+      const datalist = document.getElementById('person-list');
+      const nameToId = {};
+      Object.values(individuals).sort((a,b) => a.name.localeCompare(b.name)).forEach(ind => {
+        const option = document.createElement('option');
+        const displayName = `${ind.name} ${ind.birth ? '(' + ind.birth.split(' ').pop() + ')' : ''}`.trim();
+        option.value = displayName;
+        datalist.appendChild(option);
+        nameToId[displayName] = ind.id;
+      });
+
+      function getAncestors(startId) {
+        const visitedInds = new Set();
+        const visitedFams = new Set();
+        
+        function traverse(id) {
+          if (!id || visitedInds.has(id)) return;
+          visitedInds.add(id);
+          const ind = individuals[id];
+          if (!ind) return;
+          
+          ind.familiesAsChild.forEach(famId => {
+            visitedFams.add(famId);
+            const fam = families[famId];
+            if (fam) {
+              traverse(fam.husband);
+              traverse(fam.wife);
+            }
+          });
+        }
+        
+        traverse(startId);
+        return { visitedInds, visitedFams };
+      }
+
+      const container = d3.select("#graph-container");
+      
+      // Global SVG setup
+      const svg = container.append("svg")
+        .attr("width", window.innerWidth)
+        .attr("height", window.innerHeight);
+      const zoomGroup = svg.append("g");
+      const zoom = d3.zoom()
+        .scaleExtent([0.05, 4])
+        .on("zoom", (event) => zoomGroup.attr("transform", event.transform));
+      svg.call(zoom);
+
+      window.addEventListener('resize', () => {
+        svg.attr("width", window.innerWidth).attr("height", window.innerHeight);
+      });
+
+      function renderGraph(selectedId = null) {
+        zoomGroup.selectAll("*").remove(); // Clear previous graph
+        
+        let activeInds, activeFams;
+        
+        if (selectedId) {
+          const result = getAncestors(selectedId);
+          activeInds = result.visitedInds;
+          activeFams = result.visitedFams;
+        } else {
+          activeInds = new Set(Object.keys(individuals));
+          activeFams = new Set(Object.keys(families));
+        }
+
+        const nodes = [];
+        const links = [];
+        const nodeMap = {};
+
+        // Build Nodes
+        Object.values(individuals).forEach(ind => {
+          if (!activeInds.has(ind.id)) return;
+
+          let photoUrl = null;
+          if (ind.photos && ind.photos.length > 0) {
+             const mId = ind.photos[0];
+             if (media[mId] && media[mId].file) {
+                 let f = media[mId].file;
+                 if (!f.startsWith('http')) f = 'data/' + f;
+                 photoUrl = f;
+             }
+          }
+
+          const node = { id: ind.id, type: 'individual', name: ind.name, sex: ind.sex, birth: ind.birth, death: ind.death, photo: photoUrl };
+          nodes.push(node);
+          nodeMap[node.id] = node;
+        });
+
+        // Build Families & Links
+        Object.values(families).forEach(fam => {
+          if (!activeFams.has(fam.id)) return;
+
+          const famNodeId = `fam-${fam.id}`;
+          const famNode = { id: famNodeId, type: 'family' };
+          nodes.push(famNode);
+          nodeMap[famNodeId] = famNode;
+
+          if (fam.husband && nodeMap[fam.husband]) {
+            links.push({ source: fam.husband, target: famNodeId, type: 'parent-male' });
+          }
+          if (fam.wife && nodeMap[fam.wife]) {
+            links.push({ source: fam.wife, target: famNodeId, type: 'parent-female' });
+          }
+          fam.children.forEach(child => {
+            if (nodeMap[child]) {
+              links.push({ source: famNodeId, target: child, type: 'child' });
+            }
+          });
+        });
+
+        if (nodes.length === 0) return;
+
+        // --- Dagre Layout Setup ---
+        const g = new dagre.graphlib.Graph();
+        g.setGraph({ rankdir: 'TB', nodesep: 80, edgesep: 40, ranksep: 100, marginx: 50, marginy: 50 });
+        g.setDefaultEdgeLabel(() => ({}));
+
+        const cardWidth = 160;
+        const cardHeight = 190;
+        const famNodeSize = 20;
+
+        nodes.forEach(n => {
+          g.setNode(n.id, { width: n.type === 'family' ? famNodeSize : cardWidth, height: n.type === 'family' ? famNodeSize : cardHeight });
+        });
+        links.forEach(l => g.setEdge(l.source, l.target));
+
+        dagre.layout(g);
+
+        nodes.forEach(n => {
+          const dagreNode = g.node(n.id);
+          n.x = dagreNode.x;
+          n.y = dagreNode.y;
+        });
+        links.forEach(l => {
+          l.points = g.edge(l.source, l.target).points;
+        });
+
+        // Center graph
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        nodes.forEach(n => {
+          minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
+          maxX = Math.max(maxX, n.x); maxY = Math.max(maxY, n.y);
+        });
+        const graphWidth = maxX - minX || 1;
+        const graphHeight = maxY - minY || 1;
+        const scale = Math.min(0.8, window.innerWidth / graphWidth, window.innerHeight / graphHeight);
+        const cx = (window.innerWidth - graphWidth * scale) / 2 - minX * scale;
+        const cy = (window.innerHeight - graphHeight * scale) / 2 - minY * scale;
+        svg.transition().duration(750).call(zoom.transform, d3.zoomIdentity.translate(cx, cy + 100).scale(scale));
+
+        // Draw Links
+        const lineGenerator = d3.line().x(d => d.x).y(d => d.y).curve(d3.curveBasis);
+        zoomGroup.append("g").attr("class", "links")
+          .selectAll("path").data(links).join("path")
+          .attr("class", d => `link ${d.type}`)
+          .attr("d", d => lineGenerator(d.points));
+
+        // Draw Nodes
+        const nodeElements = zoomGroup.append("g").attr("class", "nodes")
+          .selectAll("g").data(nodes).join("g")
+          .attr("transform", d => `translate(${d.x},${d.y})`);
+
+        nodeElements.filter(d => d.type === 'family')
+          .append("circle").attr("r", 8).attr("fill", "#64748b").attr("stroke", "#334155").attr("stroke-width", 2);
+
+        const indNodes = nodeElements.filter(d => d.type === 'individual');
+        const foreignObjects = indNodes.append("foreignObject")
+          .attr("x", -cardWidth / 2).attr("y", -cardHeight / 2)
+          .attr("width", cardWidth).attr("height", cardHeight).style("overflow", "visible");
+
+        const cardDiv = foreignObjects.append("xhtml:div").attr("class", d => `card ${d.sex === 'F' ? 'female' : 'male'}`);
+
+        cardDiv.each(function(d) {
+          const el = d3.select(this);
+          if (d.photo) el.append("img").attr("src", d.photo).attr("class", "photo");
+          else el.append("div").attr("class", "photo-placeholder").text(d.name ? d.name.charAt(0) : '?');
+          
+          el.append("div").attr("class", "name").text(d.name);
+          if (d.birth || d.death) {
+            const dates = el.append("div").attr("class", "dates");
+            if (d.birth) dates.append("span").text(`* ${d.birth} `);
+            if (d.death) dates.append("span").text(`+ ${d.death}`);
+          }
+        });
+      }
+
+      // Initial Render
+      renderGraph();
+
+      // UI Events
+      const searchInput = document.getElementById('person-search');
+      const resetBtn = document.getElementById('reset-btn');
+
+      searchInput.addEventListener('change', (e) => {
+        const val = e.target.value;
+        if (!val) return;
+        
+        if (nameToId[val]) {
+          renderGraph(nameToId[val]);
+        } else {
+          // Try to find a partial match if they didn't click the autocomplete
+          const lowerVal = val.toLowerCase();
+          const matchKey = Object.keys(nameToId).find(k => k.toLowerCase().includes(lowerVal));
+          if (matchKey) {
+            searchInput.value = matchKey;
+            renderGraph(nameToId[matchKey]);
+          }
+        }
+      });
+
+      resetBtn.addEventListener('click', () => {
+        searchInput.value = '';
+        renderGraph();
+      });
+    }
+  </script>
+</body>
+</html>
